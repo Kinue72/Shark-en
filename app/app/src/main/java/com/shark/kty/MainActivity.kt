@@ -539,6 +539,9 @@ class MainActivity : ComponentActivity() {
         if (exploit == ExploitKind.CVE99491_X300PRO && savedManager == null) {
             manager = ManagerKind.NEXT
         }
+        if (exploit == ExploitKind.CVE99491_X500PROMAX && savedManager == null) {
+            manager = ManagerKind.FINASU
+        }
         if (exploit == ExploitKind.CVE61118_OP12 && savedManager == null) {
             manager = ManagerKind.NEXT
         }
@@ -561,6 +564,7 @@ class MainActivity : ComponentActivity() {
                 AppRoot()
             }
         }
+        maybeStartAutoRoot()
     }
 
     /* ===== Root chrome ===== */
@@ -1541,6 +1545,15 @@ class MainActivity : ComponentActivity() {
                     Icons.Filled.Warning,
                     stringResource(R.string.v2502w_chain_warning_title),
                     summary = stringResource(R.string.v2502w_chain_warning)
+                )
+            }
+        }
+        if (exploit == ExploitKind.CVE99491_X500PROMAX) {
+            Group {
+                SettingItem(
+                    Icons.Filled.Warning,
+                    stringResource(R.string.v2610_chain_warning_title),
+                    summary = stringResource(R.string.v2610_chain_warning)
                 )
             }
         }
@@ -2907,6 +2920,10 @@ class MainActivity : ComponentActivity() {
                     ExploitKind.V2562 -> arrayOf("$nativeDir/libv2562.so", "run")
                     ExploitKind.CPH2841 -> arrayOf("$nativeDir/libcph2841.so", "run")
                     ExploitKind.CVE99491_X300PRO -> arrayOf("$nativeDir/libv2502w.so", "run")
+                    ExploitKind.CVE99491_X500PROMAX -> arrayOf(
+                        "$nativeDir/libk61821r.so",
+                        "--mode=real_cred"
+                    )
                     ExploitKind.CVE61258_X300PRO -> arrayOf("$nativeDir/libv2502.so", "run")
                     ExploitKind.CVE66118 -> arrayOf("$nativeDir/libk66118.so", "run")
                     ExploitKind.CVE66118_X8PROMAX -> arrayOf("$nativeDir/libk66118.so", "run")
@@ -2937,7 +2954,8 @@ class MainActivity : ComponentActivity() {
                     }
                     return@launch
                 }
-                val rc = runStreaming(cmd, nativeDir)
+                val workDir = if (cmd[0].startsWith("/data/local/tmp/")) "/data/local/tmp" else nativeDir
+                val rc = runStreaming(cmd, workDir)
                 exit = rc
                 addLog("exploit exit=$rc")
                 val (active, se) = readDeviceState()
@@ -3016,6 +3034,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun runShellCommand(script: String): Int =
+        PrivService.newProcess(arrayOf("sh", "-c", script), shizukuEnv(), "/").waitFor()
+
+    private fun stageProfileAsset(assetName: String, dest: String): Boolean {
+        val encoded = try {
+            assets.open(assetName).use {
+                android.util.Base64.encodeToString(it.readBytes(), android.util.Base64.NO_WRAP)
+            }
+        } catch (t: Throwable) {
+            addLog("Profile staging failed: $t")
+            return false
+        }
+        val tmp = "$dest.b64"
+
+        return try {
+            if (runShellCommand("rm -f '$dest' '$tmp'; : > '$tmp'") != 0) {
+                addLog("Profile staging failed: init")
+                return false
+            }
+            for (chunk in encoded.chunked(1500)) {
+                val rc = runShellCommand("printf '%s' '$chunk' >> '$tmp'")
+                if (rc != 0) {
+                    addLog("Profile staging failed rc=$rc")
+                    return false
+                }
+            }
+            val rc = runShellCommand("base64 -d '$tmp' > '$dest' && rm -f '$tmp'")
+            if (rc != 0) {
+                addLog("Profile staging failed rc=$rc")
+                return false
+            }
+            true
+        } catch (t: Throwable) {
+            addLog("Profile staging failed: $t")
+            false
+        }
+    }
+
     private fun runStreaming(cmd: Array<String>, dir: String): Int {
         val susfsKo = if (exploit == ExploitKind.CVE61821) {
             "${applicationInfo.nativeLibraryDir}/libsusfs_guard_lkm.so"
@@ -3025,9 +3081,16 @@ class MainActivity : ComponentActivity() {
         val susfsActive = susfsSupport && supportsSusfs()
         val universal = dynamicSwitching && supportsUniversal()
         val initialManager = if (manager == ManagerKind.DYNAMIC) ManagerKind.KERNELSU else manager
+        val v2610Profile = if (exploit == ExploitKind.CVE99491_X500PROMAX) {
+            val dest = "/data/local/tmp/cve99491_v2610_profile.json"
+            if (!stageProfileAsset("cve99491_v2610_profile.json", dest)) return -1
+            dest
+        } else null
         val env = shizukuEnv() + arrayOf(
             "PYB110_DIR=$dir",
+            "PYB110_NATIVE_DIR=${applicationInfo.nativeLibraryDir}",
             "PYB110_MANAGER=${initialManager.manager}",
+            "CVE99491_KSU_MANAGER=${initialManager.pkg}",
             "PYB110_MANAGER_PKG=${initialManager.pkg}",
             "PYB110_LATE_LOAD=1",
             "PYB110_UNLOAD_GUARD=${if (unloadGuard) "1" else "0"}",
@@ -3041,7 +3104,7 @@ class MainActivity : ComponentActivity() {
             "PYB110_FILES_DIR=${filesDir.absolutePath}",
             "PYB110_SUSFS_KO=$susfsKo",
             "PYB110_VFS_KO=${applicationInfo.nativeLibraryDir}/libhybridmount.so",
-        ) + if (exploit == ExploitKind.CVE61157 || exploit == ExploitKind.CVE61118_OP12 || exploit == ExploitKind.CVE61157_K80 || exploit == ExploitKind.CVE61157_ACE5 || exploit == ExploitKind.CVE61157_FLOURITE || exploit == ExploitKind.CVE61157_FLOURITE_308 || exploit == ExploitKind.CVE61157_NOTE14PRO || exploit == ExploitKind.CVE61157_LAPIS || exploit == ExploitKind.CVE61157_PADGO2 || exploit == ExploitKind.CVE61157_XIAOMI14TPRO || exploit == ExploitKind.CVE61157_OP12G00D) arrayOf("PAYLOAD_CMD=sh /data/local/tmp/ksu_stage.sh ${initialManager.pkg}") else emptyArray()
+        ) + (if (v2610Profile != null) arrayOf("CVE99491_PROFILE=$v2610Profile") else emptyArray()) + if (exploit == ExploitKind.CVE61157 || exploit == ExploitKind.CVE61118_OP12 || exploit == ExploitKind.CVE61157_K80 || exploit == ExploitKind.CVE61157_ACE5 || exploit == ExploitKind.CVE61157_FLOURITE || exploit == ExploitKind.CVE61157_FLOURITE_308 || exploit == ExploitKind.CVE61157_NOTE14PRO || exploit == ExploitKind.CVE61157_LAPIS || exploit == ExploitKind.CVE61157_PADGO2 || exploit == ExploitKind.CVE61157_XIAOMI14TPRO || exploit == ExploitKind.CVE61157_OP12G00D) arrayOf("PAYLOAD_CMD=sh /data/local/tmp/ksu_stage.sh ${initialManager.pkg}") else emptyArray()
         val p = PrivService.newProcess(cmd, env, dir)
         val out = p.getInputStream()
         val err = p.getErrorStream()
@@ -3107,6 +3170,7 @@ class MainActivity : ComponentActivity() {
         V2562("CVE-2026-99491-6.12.58 vivo"),
         CPH2841("CVE-2026-99491-6.12.69 CPH2841"),
         CVE99491_X300PRO("CVE-2026-99491-6.12.81-vivoX300Pro"),
+        CVE99491_X500PROMAX("CVE-2026-99491-6.18.21-vivoX500ProMax"),
         CVE66118_X8PROMAX("CVE-2026-98260-6.6.118-X8ProMax"),
         CVE66118_X7PRO("CVE-2026-98260-6.6.118-X7Pro"),
         CVE66118_F7("CVE-2026-98260-6.6.118-F7"),
@@ -3200,6 +3264,7 @@ class MainActivity : ComponentActivity() {
     private fun hidesOplusOnlyOptions(): Boolean =
         isXiaomiPortKernel() || exploit == ExploitKind.V2562 ||
             exploit == ExploitKind.CVE99491_X300PRO ||
+            exploit == ExploitKind.CVE99491_X500PROMAX ||
             exploit == ExploitKind.CVE61258_X300PRO
 
     /** No gate kernels remain. */
@@ -3217,6 +3282,7 @@ class MainActivity : ComponentActivity() {
             exploit != ExploitKind.V2562 &&
             exploit != ExploitKind.CPH2841 &&
             exploit != ExploitKind.CVE99491_X300PRO &&
+            exploit != ExploitKind.CVE99491_X500PROMAX &&
             exploit != ExploitKind.CVE61258_X300PRO &&
             exploit != ExploitKind.UNSUPPORTED
 
@@ -3239,7 +3305,8 @@ class MainActivity : ComponentActivity() {
             // The X300 Ultra chain loads each manager's own LKM, so all of
             // them are offered.  Dynamic switching is the universal-LKM
             // feature and does not apply here.
-            exploit == ExploitKind.V2562 || exploit == ExploitKind.CVE99491_X300PRO ->
+            exploit == ExploitKind.V2562 || exploit == ExploitKind.CVE99491_X300PRO ||
+                exploit == ExploitKind.CVE99491_X500PROMAX ->
                 ManagerKind.entries.filter { it != ManagerKind.DYNAMIC }
             // The X300 Pro chain still pairs its bundled Next image only.
             exploit == ExploitKind.CVE61258_X300PRO -> listOf(ManagerKind.NEXT)
@@ -3317,6 +3384,7 @@ class MainActivity : ComponentActivity() {
             "6.12.58-android16-6-ga0924fec0959-ab16880834-4k" to ExploitKind.V2562,
             "6.12.58-android16-6-g7dd0640b94c9-abogki583693127-4k" to ExploitKind.CVE61258_X300PRO,
             "6.12.81-android16-6-g653286294e02-abogki584972954-4k" to ExploitKind.CVE99491_X300PRO,
+            "6.18.21-android17-5-gca332eba048a-ab16918267-4k" to ExploitKind.CVE99491_X500PROMAX,
             "6.12.58-android16-6-g925a103d123c-ab15898589-4k" to ExploitKind.CVE61258,
             "6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k" to ExploitKind.CVE66118,
             "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k" to ExploitKind.CVE66118,
